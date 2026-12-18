@@ -52,6 +52,10 @@ A `CLAUDE_CODE_OAUTH_TOKEN` — usually a long-lived `claude setup-token` — ca
 
 If one source holds an expired or "locked out" token, OpenUsage falls back to the others — so signing in again with `claude` outside the app is picked up on the next refresh, without restarting OpenUsage. Claude Code tokens are refreshed automatically; rotated tokens are written back only while the ordered login candidates still match the start of the refresh, so a newly added higher-priority login wins. Claude Desktop tokens are never refreshed or written by OpenUsage.
 
+Saving a refreshed Claude Code token updates only its access token, refresh token, and expiry in the
+latest credential document. MCP logins and other Claude Code fields are preserved, including changes
+made while OpenUsage was refreshing.
+
 ## Claude Swap accounts
 
 OpenUsage discovers the saved accounts in Claude Swap's `~/.claude-swap-backup/sequence.json`
@@ -61,8 +65,8 @@ adding or removing a saved account.
 
 If the default login identifies an account but has no organization ID, it remains available as a
 separate default card alongside saved Swap accounts. OpenUsage does not guess which saved
-organization it belongs to. Its spending stays excluded while multiple accounts are known, until
-the login identifies its organization.
+organization it belongs to. While multiple accounts are known, its spending covers only terminal
+sessions that record no account (see below), until the login identifies its organization.
 
 Saved accounts use the active default login when it names that exact account, followed by their own
 Claude Swap session profile's Keychain entry and credential file. They
@@ -78,8 +82,8 @@ Session profile credentials can renew normally, with updates saved back to that 
 
 Local spending includes Claude Swap session histories as well as the default Claude history. Shared
 history is deduplicated and filtered by its recorded account and organization; entries without account
-ownership stay excluded when multiple accounts are known. Broader SDK and Conductor history
-attribution is outside this change's scope; missing ownership is not inferred from the current login.
+ownership in Swap session histories stay excluded when multiple accounts are known. Broader SDK and
+Conductor history attribution is outside this change's scope.
 
 ## The spend tiles
 
@@ -87,7 +91,14 @@ Today / Yesterday / Last 30 Days are computed **locally**: OpenUsage reads the C
 
 Sessions that do not identify their account, including usage from pi and third-party tools such as
 Conductor, count as long as OpenUsage has never seen more than one Claude account. Once multiple
-accounts are discovered, unattributed usage is left out instead of being assigned to the wrong card.
+accounts are discovered, most unattributed usage is left out instead of being assigned to the wrong card.
+
+The exception is plain terminal sessions. Claude Code only records the account for sessions run
+through Claude Desktop or Remote Control, so ordinary `claude` sessions in the default Claude folder
+(`~/.claude` or `$CLAUDE_CONFIG_DIR`) record none. These count on the card for the account Claude Code
+is currently signed in to, checked again on every refresh. Sessions Claude Desktop lists as its own are left to the Desktop cards. If
+you switched Claude Code to another account in the last 30 days, sessions from before the switch
+also count on the current account's card.
 
 Subagent logs inherit their parent session's ownership, even when that parent is older than the
 spend window. Sessions with conflicting account or organization records are excluded. OpenUsage
@@ -107,7 +118,7 @@ Local spend does not require a Claude OAuth login. If Claude Code uses an API-ke
 - **"Claude Desktop login found"** — refresh manually and choose **Always Allow** when macOS asks for access to `Claude Safe Storage`.
 - **"Claude Desktop login is stale"** — open Claude Desktop so it can renew the login, then refresh OpenUsage.
 - **"Re-login for live usage"** (an amber warning on the Claude header) — your saved login can authenticate for inference but can't read your subscription limits, because it lacks the `user:profile` access (this is what an inference-only token from `claude setup-token` carries). Run `claude` and sign in again with your Claude account, then refresh; the spend tiles keep working in the meantime.
-- **"Updates blocked by Anthropic"** (an amber warning on the Claude header) — the usage API is throttling OpenUsage. It keeps the last values from the same login, shows when it will retry, and backs off in the meantime. A different login starts with a fresh cache and cooldown.
+- **"Updates blocked by Anthropic"** (an amber warning on the Claude header) — the usage API is throttling OpenUsage. It keeps the last values from the same login — including, right after a relaunch, the limits cached for the same verified account (windows that have already reset are dropped) — shows when it will retry, and backs off in the meantime. A different login starts with a fresh cache and cooldown.
 - **Spend tiles show "No data"** — OpenUsage found no Claude Code logs in the last 30 days. If your logs live somewhere custom, set `CLAUDE_CONFIG_DIR` so both Claude Code and OpenUsage look in the same place.
 
 ## Under the hood

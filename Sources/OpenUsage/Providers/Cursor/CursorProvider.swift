@@ -16,17 +16,23 @@ final class CursorProvider: ProviderRuntime {
     let usageClient: CursorUsageClient
     let now: @Sendable () -> Date
     let pricing: @Sendable () async -> ModelPricing
+    let spendHistoryBudget: TimeInterval
+    let usageHistoryStore: CursorUsageHistoryStore
 
     init(
         authStore: CursorAuthStore = CursorAuthStore(),
         usageClient: CursorUsageClient = CursorUsageClient(),
         now: @escaping @Sendable () -> Date = Date.init,
-        pricing: @escaping @Sendable () async -> ModelPricing = { await ModelPricingStore.shared.current() }
+        pricing: @escaping @Sendable () async -> ModelPricing = { await ModelPricingStore.shared.current() },
+        spendHistoryBudget: TimeInterval = 20,
+        usageHistoryStore: CursorUsageHistoryStore = CursorUsageHistoryStore()
     ) {
         self.authStore = authStore
         self.usageClient = usageClient
         self.now = now
         self.pricing = pricing
+        self.spendHistoryBudget = spendHistoryBudget
+        self.usageHistoryStore = usageHistoryStore
     }
 
     var widgetDescriptors: [WidgetDescriptor] {
@@ -50,7 +56,7 @@ final class CursorProvider: ProviderRuntime {
                 .exportingHistory(
                     scope: .accountWide,
                     estimatedCost: true,
-                    sourceNote: "From your Cursor usage export"
+                    sourceNote: "From your Cursor usage history"
                 )
         ] + WidgetDescriptor.spendTiles(
             provider: provider,
@@ -110,16 +116,24 @@ final class CursorProvider: ProviderRuntime {
         // The access token may have rotated during the usage fetch's refresh-and-retry; read the live one.
         let currentToken = authState.accessToken ?? accessToken
 
-        let (planName, planInfoUnavailable) = await fetchPlanName(accessToken: currentToken)
+        let (planInfoName, planInfoUnavailable) = await fetchPlanName(accessToken: currentToken)
+        let routingPlanName = CursorUsageMapper.routingPlanName(
+            planInfoName: planInfoName,
+            membershipType: authState.membershipType
+        )
+        let displayPlanName = CursorUsageMapper.resolvedPlanName(
+            planInfoName: planInfoName,
+            membershipType: authState.membershipType
+        )
         let fallback = CursorUsageMapper.shouldUseRequestBasedFallback(
             usage: usage,
-            planName: planName,
+            planName: routingPlanName,
             planInfoUnavailable: planInfoUnavailable
         )
         if fallback.shouldFallback {
             var mapped = try await usageSummaryAndRequestResult(
                 accessToken: currentToken,
-                planName: planName,
+                planName: displayPlanName ?? routingPlanName,
                 unavailableMessage: fallback.message
             )
             await appendGrokBotUsage(to: &mapped.lines, accessToken: currentToken)
@@ -131,7 +145,7 @@ final class CursorProvider: ProviderRuntime {
             do {
                 var mapped = try await requestBasedResult(
                     accessToken: currentToken,
-                    planName: planName,
+                    planName: displayPlanName ?? routingPlanName,
                     unavailableMessage: "Cursor request-based usage data unavailable. Try again later."
                 )
                 await appendGrokBotUsage(to: &mapped.lines, accessToken: currentToken)
@@ -145,13 +159,65 @@ final class CursorProvider: ProviderRuntime {
         let stripeBalanceCents = await fetchStripeBalanceCents(accessToken: currentToken)
         var mapped = try CursorUsageMapper.mapUsage(
             usage: usage,
-            planName: planName,
+            planName: planInfoName,
             creditGrants: creditGrants,
             stripeBalanceCents: stripeBalanceCents
+        )
+        mapped.plan = CursorUsageMapper.resolvedPlanLabel(
+            planInfoName: planInfoName,
+            membershipType: authState.membershipType
+        )
+        await enrichPrimaryUsageFromSummaryIfNeeded(
+            accessToken: currentToken,
+            usage: usage,
+            planInfoName: planInfoName,
+            membershipType: authState.membershipType,
+            mapped: &mapped
         )
         await appendGrokBotUsage(to: &mapped.lines, accessToken: currentToken)
         let history = await appendSpendLines(to: &mapped.lines, accessToken: currentToken)
         return snapshot(mapped, usageHistory: history)
+    }
+
+    /// Model-pool Enterprise/team seats often keep a usable primary usage payload but omit on-demand
+    /// there. usage-summary still carries Extra Usage for those accounts.
+    private func enrichPrimaryUsageFromSummaryIfNeeded(
+        accessToken: String,
+        usage: [String: Any],
+        planInfoName: String?,
+        membershipType: String?,
+        mapped: inout CursorMappedUsage
+    ) async {
+        let needsOnDemand = !mapped.lines.contains(where: { $0.label == "On-demand" })
+        let facts = CursorPlanUsageFacts(usage: usage)
+        let localIsOrg = membershipType.map { CursorUsageMapper.orgMembershipTypes.contains($0) } ?? false
+        // Only org / team-shaped seats: personal Pro model pools must not trigger usage-summary.
+        guard localIsOrg || facts.isTeamByShape else { return }
+        // Local org already fixed the badge; skip the extra call when Extra Usage is present.
+        if localIsOrg, !needsOnDemand { return }
+
+        guard let summary = await fetchOptionalJSONObject(label: "usage-summary", request: {
+            try await self.usageClient.fetchUsageSummary(accessToken: accessToken)
+        }) else {
+            return
+        }
+        if !CursorUsageSummaryMapper.hasUsableSummaryPayload(summary) {
+            AppLog.warn(LogTag.plugin("cursor"), "optional usage-summary response contained no usable usage fields")
+            return
+        }
+        if needsOnDemand {
+            CursorUsageSummaryMapper.appendMissingOnDemand(from: summary, to: &mapped.lines)
+        }
+        let summaryMembership = (summary["membershipType"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        mapped.plan = CursorUsageMapper.resolvedPlanLabel(
+            planInfoName: planInfoName,
+            membershipType: CursorUsageMapper.preferredMembership(
+                local: membershipType,
+                summary: summaryMembership
+            )
+        ) ?? mapped.plan
     }
 
     /// Grok Bot uses the same Cursor account but keeps a separate weekly allowance. Missing access is
@@ -178,55 +244,41 @@ final class CursorProvider: ProviderRuntime {
         lines.append(line)
     }
 
-    /// Strictly additive: fetch the usage CSV and append the three per-day spend tiles. Any failure
-    /// (no session, non-2xx, or undecodable body) appends nothing, so the live Cursor mapping is never
-    /// affected and the spend tiles fall back to "No data".
+    /// Spend history is best-effort and never affects the live Cursor usage mapping.
     private func appendSpendLines(to lines: inout [MetricLine], accessToken: String) async -> ProviderUsageHistory? {
-        let calendar = Calendar.current
-        let end = now()
-        let startOfToday = calendar.startOfDay(for: end)
-        let start = calendar.date(byAdding: .day, value: -29, to: startOfToday) ?? startOfToday
-
-        let response: HTTPResponse?
-        do {
-            response = try await usageClient.fetchUsageCSV(accessToken: accessToken, start: start, end: end)
-        } catch {
-            AppLog.warn(LogTag.plugin("cursor"), "usage CSV request failed")
+        guard let session = CursorUsageClient.session(from: accessToken) else {
+            AppLog.warn(LogTag.plugin("cursor"), "usage events could not be prepared from the current session")
             return nil
         }
-        guard let response else {
-            AppLog.warn(LogTag.plugin("cursor"), "usage CSV request could not be prepared from the current session")
-            return nil
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            AppLog.warn(LogTag.plugin("cursor"), "usage CSV request returned HTTP \(response.statusCode)")
-            return nil
-        }
-        guard let csv = String(data: response.body, encoding: .utf8) else {
-            AppLog.warn(LogTag.plugin("cursor"), "usage CSV response was not valid UTF-8")
+        let currentTime = now()
+        let fetcher = CursorSpendHistoryFetcher(
+            client: usageClient,
+            store: usageHistoryStore,
+            budget: spendHistoryBudget
+        )
+        guard let days = await fetcher.refresh(
+            accessToken: accessToken,
+            userID: session.userID,
+            now: currentTime
+        ) else {
             return nil
         }
         let pricing = await pricing()
-        do {
-            let parsed = try CursorUsageCSV.parse(csv: csv, pricing: pricing)
-            if parsed.rejectedRowCount > 0 {
-                AppLog.warn(
-                    LogTag.plugin("cursor"),
-                    "usage CSV ignored \(parsed.rejectedRowCount) malformed row\(parsed.rejectedRowCount == 1 ? "" : "s")"
+        let rows = days.flatMap { dayStart, day in
+            day.models.map { model, tokens in
+                CursorUsageRow(
+                    date: dayStart,
+                    model: model,
+                    tokens: tokens,
+                    imputedCostDollars: pricing.estimatedCostDollars(
+                        model: model,
+                        tokens: tokens,
+                        applyLongContextRates: false
+                    )
                 )
             }
-            return CursorUsageMapper.appendSpendLines(rows: parsed.rows, now: end, pricing: pricing, to: &lines)
-        } catch let error as CursorUsageCSVError {
-            switch error {
-            case .missingColumns(let columns):
-                AppLog.warn(LogTag.plugin("cursor"), "usage CSV missing required columns: \(columns.joined(separator: ", "))")
-            case .malformedCSV:
-                AppLog.warn(LogTag.plugin("cursor"), "usage CSV is structurally malformed")
-            }
-        } catch {
-            AppLog.warn(LogTag.plugin("cursor"), "usage CSV could not be parsed")
         }
-        return nil
+        return CursorUsageMapper.appendSpendLines(rows: rows, now: currentTime, pricing: pricing, to: &lines)
     }
 
     private func fetchUsageWithRetry(accessToken: String, authState: inout CursorAuthState) async throws -> HTTPResponse {
@@ -307,8 +359,12 @@ final class CursorProvider: ProviderRuntime {
         }) else {
             return nil
         }
+        // Enterprise seats often return a body without grant fields. That is not a schema error —
+        // only warn when Cursor claimed grants but the payload cannot be read.
         guard let hasCreditGrants = body["hasCreditGrants"] as? Bool else {
-            AppLog.warn(LogTag.plugin("cursor"), "optional credit-grants response contained invalid grant metadata")
+            if body["hasCreditGrants"] != nil {
+                AppLog.warn(LogTag.plugin("cursor"), "optional credit-grants response contained invalid grant metadata")
+            }
             return nil
         }
         if hasCreditGrants {
