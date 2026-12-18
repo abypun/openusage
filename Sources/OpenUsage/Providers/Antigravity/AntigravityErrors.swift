@@ -1,8 +1,6 @@
 import Foundation
 
-/// Antigravity surfaces three user-facing failures. Every per-strategy error (LS not running, a decode
-/// miss) is swallowed and the next strategy is tried; only when all strategies are exhausted does one of
-/// these reach the UI.
+/// Safe messages for quota failures. Raw CLI output can contain account details.
 enum AntigravityError: Error, LocalizedError, Equatable {
     /// No usable credentials anywhere (no LS running, no keychain token, nothing cached).
     case notSignedIn
@@ -15,6 +13,9 @@ enum AntigravityError: Error, LocalizedError, Equatable {
     /// Credentials exist and look valid, but every endpoint was unreachable (network / server outage).
     /// Distinct from `notSignedIn` so a signed-in user isn't told to start Antigravity during an outage.
     case unavailable
+    case invalidCLIResponse
+    case cliSignInRequired
+    case cliTooOld
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +27,12 @@ enum AntigravityError: Error, LocalizedError, Equatable {
             return "Antigravity credentials are invalid. Open Antigravity or run `agy` to sign in again."
         case .authExpired:
             return "Antigravity sign-in expired. Open Antigravity or run `agy` to refresh."
+        case .invalidCLIResponse:
+            return "Couldn’t read Antigravity quotas. Check `agy usage --json` and try again."
+        case .cliSignInRequired:
+            return "Run `agy login` to sign in to Antigravity, then refresh."
+        case .cliTooOld:
+            return "Update Antigravity CLI to 1.5.22 or later, then refresh."
         case .unavailable:
             return "Antigravity usage is temporarily unavailable. Try again shortly."
         }

@@ -263,6 +263,9 @@ extension AntigravityError: CategorizedError {
         case .invalidCredentialData: .authInvalid
         case .authExpired: .authExpired
         case .unavailable: .network
+        case .invalidCLIResponse: .decoding
+        case .cliSignInRequired: .notLoggedIn
+        case .cliTooOld: .notAvailable
         }
     }
 }

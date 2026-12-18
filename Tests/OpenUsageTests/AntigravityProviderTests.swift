@@ -302,6 +302,7 @@ final class AntigravityProviderTests: XCTestCase {
             return "go-keyring-base64:" + Data(inner.utf8).base64EncodedString()
         }
         return AntigravityProvider(
+            cli: nil,
             authStore: AntigravityAuthStore(keychain: FakeKeychain(wrapped), files: FakeFiles()),
             usageClient: AntigravityUsageClient(lsHTTP: routing, http: routing),
             discovery: LanguageServerDiscovery(processRunner: EmptyProcessRunner()),

@@ -4,18 +4,14 @@ import Foundation
 /// fraction-based and shown as up to four percent meters: the shared Gemini pool and the shared
 /// non-Gemini pool (Claude, GPT-OSS), each with a rolling 5-hour and a weekly window.
 ///
-/// Probe order, best source first:
-/// 1. Antigravity language server (running app) — richest, gives the authoritative plan.
-/// 2. `agy` language server (running CLI).
-/// 3. Keychain token → Google Cloud Code (works with the app closed); refreshes via Google OAuth.
-///
-/// On each source, `RetrieveUserQuotaSummary` is tried first (the only endpoint reporting the merged
-/// pools and the weekly windows); builds without it fall back to the legacy per-model endpoints,
-/// which are 5h-only — the weekly meters read "No data" there.
+/// Prefer the installed CLI's quota command, then try the IDE and legacy CLI language
+/// servers, followed by Cloud Code with a Keychain login. Conversation history is local
+/// to this Mac and can be shown independently when quotas are unavailable.
 @MainActor
 final class AntigravityProvider: ProviderRuntime {
     let provider = Provider(id: "antigravity", displayName: "Antigravity", icon: .providerMark("antigravity"))
 
+    let cli: AntigravityCLI?
     let authStore: AntigravityAuthStore
     let usageClient: AntigravityUsageClient
     let discovery: LanguageServerDiscovery
@@ -26,6 +22,7 @@ final class AntigravityProvider: ProviderRuntime {
     private static let usageSourceNote = "From your Antigravity conversations (estimated)"
 
     init(
+        cli: AntigravityCLI? = AntigravityCLI(),
         authStore: AntigravityAuthStore = AntigravityAuthStore(),
         usageClient: AntigravityUsageClient = AntigravityUsageClient(),
         discovery: LanguageServerDiscovery = LanguageServerDiscovery(),
@@ -33,6 +30,7 @@ final class AntigravityProvider: ProviderRuntime {
         now: @escaping @Sendable () -> Date = Date.init,
         pricing: @escaping @Sendable () async -> ModelPricing = { await ModelPricingStore.shared.current() }
     ) {
+        self.cli = cli
         self.authStore = authStore
         self.usageClient = usageClient
         self.discovery = discovery
@@ -61,15 +59,16 @@ final class AntigravityProvider: ProviderRuntime {
     }
 
     func hasLocalCredentials() async -> Bool {
-        // The Keychain login is the source of truth. The app-owned access-token cache is derivative
-        // and must never independently enable the provider after logout.
+        // A CLI installation alone does not prove a login. Local conversation databases can
+        // supply the history rows even when the CLI keeps its login outside the old Keychain item.
+        // Detection never runs the networked usage command or trusts a derived token.
         do {
             let keychainToken = try await loadOffMainActor { [authStore] in
                 try authStore.loadKeychainToken()
             }
             guard keychainToken != nil else {
                 await loadOffMainActor { [authStore] in authStore.discardCachedToken() }
-                return false
+                return await dbUsageScanner.hasLocalHistory()
             }
             return true
         } catch {
@@ -79,43 +78,53 @@ final class AntigravityProvider: ProviderRuntime {
     }
 
     func refresh() async -> ProviderSnapshot {
+        var result: StrategyResult
+        var failure: Error?
         do {
-            var result = try await probe()
-            let refreshedAt = now()
-            var usageHistory: ProviderUsageHistory?
-
-            if let scan = await dbUsageScanner.scan(daysBack: 30, now: refreshedAt, pricing: await pricing()) {
-                usageHistory = ProviderUsageHistory(
-                    series: scan.series,
-                    modelUsage: scan.modelUsage,
-                    unknownModelsByDay: scan.unknownModelsByDay
-                )
-                SpendTileMapper.appendTokenUsage(
-                    scan.series,
-                    to: &result.lines,
-                    now: refreshedAt,
-                    unknownModelsByDay: scan.unknownModelsByDay,
-                    modelUsage: scan.modelUsage,
-                    modelSourceNote: Self.usageSourceNote
-                )
-                SpendTileMapper.appendUsageTrend(
-                    scan.series,
-                    to: &result.lines,
-                    now: refreshedAt,
-                    note: Self.usageSourceNote
-                )
-            }
-
-            return ProviderSnapshot.make(
-                provider: provider,
-                plan: result.plan,
-                lines: result.lines,
-                refreshedAt: refreshedAt,
-                usageHistory: usageHistory
-            )
+            result = try await probe()
         } catch {
-            return ProviderSnapshot.error(provider: provider, error: error)
+            failure = error
+            result = StrategyResult(plan: nil, lines: [])
         }
+        if Task.isCancelled { return .error(provider: provider, error: CancellationError()) }
+        let refreshedAt = now()
+        var usageHistory: ProviderUsageHistory?
+
+        if let scan = await dbUsageScanner.scan(daysBack: 30, now: refreshedAt, pricing: await pricing()) {
+            usageHistory = ProviderUsageHistory(
+                series: scan.series,
+                modelUsage: scan.modelUsage,
+                unknownModelsByDay: scan.unknownModelsByDay
+            )
+            SpendTileMapper.appendTokenUsage(
+                scan.series,
+                to: &result.lines,
+                now: refreshedAt,
+                unknownModelsByDay: scan.unknownModelsByDay,
+                modelUsage: scan.modelUsage,
+                modelSourceNote: Self.usageSourceNote
+            )
+            SpendTileMapper.appendUsageTrend(
+                scan.series,
+                to: &result.lines,
+                now: refreshedAt,
+                note: Self.usageSourceNote
+            )
+        } else if let failure {
+            return .error(provider: provider, error: failure)
+        }
+
+        if let failure {
+            AppLog.warn(LogTag.plugin("antigravity"), "showing local history only: \(failure.localizedDescription)")
+        }
+        return .make(
+            provider: provider,
+            plan: result.plan,
+            lines: result.lines,
+            refreshedAt: refreshedAt,
+            usageHistory: usageHistory,
+            warning: failure?.localizedDescription
+        )
     }
 
     private struct StrategyResult {
@@ -124,6 +133,18 @@ final class AntigravityProvider: ProviderRuntime {
     }
 
     private func probe() async throws -> StrategyResult {
+        var cliFailure: Error?
+        if let cli {
+            do {
+                if let lines = try await loadOffMainActor({ try cli.usage() }) {
+                    return StrategyResult(plan: nil, lines: lines)
+                }
+            } catch {
+                AppLog.warn(LogTag.plugin("antigravity"), "CLI quota lookup failed, trying legacy sources: \(error.localizedDescription)")
+                cliFailure = error
+            }
+        }
+        try Task.checkCancellation()
         if let result = await probeLS(
             processName: "language_server",
             markers: ["antigravity", "antigravity-ide"],
@@ -135,7 +156,12 @@ final class AntigravityProvider: ProviderRuntime {
         if let result = await probeLS(processName: "agy", markers: [], csrfFlag: "", portFlag: nil) {
             return result
         }
-        return try await probeCloudCode()
+        do {
+            return try await probeCloudCode()
+        } catch AntigravityError.notSignedIn {
+            // Absence of the old Keychain item tells us nothing about the CLI's own login.
+            throw cliFailure ?? AntigravityError.notSignedIn
+        }
     }
 
     // MARK: - Language server

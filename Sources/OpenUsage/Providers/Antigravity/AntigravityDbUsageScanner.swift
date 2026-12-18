@@ -54,9 +54,25 @@ actor AntigravityDbUsageScanner {
     /// existence check here would drop an unreadable store as if it held no usage.
     static func conversationsDirectories(underGeminiHome geminiHome: String) throws -> [String] {
         try listDirectoryNames(at: geminiHome)
-            .filter { $0.hasPrefix("antigravity") }
+            // The CLI also creates a regular file named antigravity-unified-session.
+            .filter { $0.hasPrefix("antigravity") && $0 != "antigravity-unified-session" }
             .sorted()
             .map { geminiHome.trimmingTrailingSlashes + "/" + $0 + "/conversations" }
+    }
+
+    /// Inspect filenames only during local provider detection. A signed-out CLI with history
+    /// can still show local usage. Do not count an empty store as a login.
+    func hasLocalHistory() -> Bool {
+        do {
+            let stores = Self.discoverDatabaseFiles(in: try conversationsDirectories().map(expandHome))
+            if !stores.failures.isEmpty {
+                AppLog.warn(LogTag.plugin("antigravity"), "some local conversation stores could not be checked")
+            }
+            return !stores.paths.isEmpty
+        } catch {
+            AppLog.warn(LogTag.plugin("antigravity"), "unable to check local conversation stores")
+            return false
+        }
     }
 
     func scan(daysBack: Int = 30, now: Date = Date(), pricing: ModelPricing) async -> LogUsageScan? {

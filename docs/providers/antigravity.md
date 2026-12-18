@@ -23,12 +23,13 @@ While a pool's rolling 5-hour window has no usage yet, that meter reads **Not st
 
 ## Where credentials come from
 
-OpenUsage never asks for a token — it reads what Antigravity already has:
+OpenUsage uses the login you already have on this Mac. You can keep the IDE closed.
 
-- **Antigravity running** — OpenUsage talks to the app's local language server (the richest source, and where the plan name comes from).
-- **App closed** — it falls back to the OAuth token Antigravity / `agy` store in your macOS Keychain and queries Google's Cloud Code API. An expired token is refreshed automatically (OpenUsage never writes back to Antigravity's own keychain item). Its short-lived cache is reused only while the same Keychain login is present and readable.
+1. **CLI** — OpenUsage tries `agy usage --json` first. It checks the usual local, Homebrew, and mise install locations. The current CLI reports quotas without a plan name.
+2. **Running IDE or older CLI** — if the command is missing or fails, OpenUsage looks for a local language server.
+3. **Existing Keychain login** — older installations may still have a token for Google Cloud Code. OpenUsage refreshes it when necessary and never writes back to Antigravity's item.
 
-If neither is available you'll see *Start Antigravity or run `agy` and try again.*
+If all quota sources fail, OpenUsage shows a warning alongside any available local history. When no history is available either, it shows the quota error.
 
 ## Spend and usage history
 
@@ -44,17 +45,20 @@ The transcript logs don't include token accounting, so they aren't used. Missing
 
 ## Troubleshooting
 
+- **Antigravity is missing** — turn it on in Customize. Installing the CLI after first launch leaves your earlier provider choices intact.
+- **CLI quotas are missing** — check that `agy usage --json` works. Use CLI 1.5.22 or later and run `agy login` if it asks you to sign in.
+
 - **"Start Antigravity or run `agy`…"** — sign in to the Antigravity app (or run `agy`) so a usable token exists, then refresh.
 - **"Couldn't read Antigravity credentials…"** — unlock Keychain or sign in to Antigravity again. OpenUsage will not use its cached access token until the current login can be verified.
 - **The weekly meters show "No data"** — your Antigravity build doesn't expose the quota-summary endpoint yet (only newer builds do). The 5-hour meters still work from the older endpoints; updating Antigravity brings the weekly meters back.
 - **A meter shows "No data"** — that pool/window wasn't in the latest response (some tiers only report certain windows). The other meters still update.
-- **Spend or usage history shows "No data"** — Antigravity hasn't written usable conversation databases yet. Run an Antigravity or `agy` session, then refresh.
+- **Spend or usage history shows "No data"** — Antigravity hasn't written usable conversation databases yet. Run an Antigravity or `agy` session, then refresh. A new model may also need the latest price list. Try another refresh once the prices have downloaded.
 - **Where did the Gemini Pro and Flash meters go?** — merged: both models draw from the one shared Gemini pool, which is now the single Session meter.
 - **Quotas look full after heavy use** — the 5-hour windows reset on a rolling basis and the weekly windows once a week; the reset time is shown on each meter.
 
 ## Under the hood
 
-Best source first: the local language server discovered by scanning for the `language_server` / `agy` process and reading its CSRF token and listening ports; then Google Cloud Code using the Keychain token, refreshed via Google OAuth when needed. OpenUsage binds its short-lived refreshed-token cache to a one-way fingerprint of the current Keychain refresh credential. Logout, account changes, legacy caches, and expired or malformed entries cannot reuse a previous account's access token. On each source OpenUsage asks the quota-summary endpoint first (`RetrieveUserQuotaSummary` on the language server, `v1internal:retrieveUserQuotaSummary` on Cloud Code) — the only endpoint that reports the merged pools and the weekly windows. Builds without it fall back to the legacy per-model endpoints (`GetUserStatus` / `GetCommandModelConfigs` locally, `fetchAvailableModels` / `retrieveUserQuota` remotely), whose per-model quotas are merged into the two pools by keeping each pool's worst remaining fraction; those endpoints only know the 5-hour windows. The plan name prefers Antigravity's own `userTier` over the inherited Windsurf plan field. Spend history comes from the generation-accounting protobuf records in each local conversation database.
+The CLI reports quota buckets in `command.data.groups`. OpenUsage matches the four existing bucket IDs, skips disabled and unknown buckets, and treats an epoch reset as absent. If the CLI is unavailable, the older language-server and Cloud Code integrations remain available. OpenUsage binds its short-lived refreshed-token cache to a one-way fingerprint of the current Keychain refresh credential. Logout, account changes, legacy caches, and expired or malformed entries cannot reuse a previous account's access token. On each older source OpenUsage asks the quota-summary endpoint first (`RetrieveUserQuotaSummary` on the language server, `v1internal:retrieveUserQuotaSummary` on Cloud Code) — the only endpoint that reports the merged pools and the weekly windows. Builds without it fall back to the legacy per-model endpoints (`GetUserStatus` / `GetCommandModelConfigs` locally, `fetchAvailableModels` / `retrieveUserQuota` remotely), whose per-model quotas are merged into the two pools by keeping each pool's worst remaining fraction; those endpoints only know the 5-hour windows. The plan name prefers Antigravity's own `userTier` over the inherited Windsurf plan field. Spend history comes from the generation-accounting protobuf records in each local conversation database.
 
 Thanks to [FelixIsaac](https://github.com/FelixIsaac) for identifying the conversation-database source and contributing the original SQLite/protobuf implementation in [issue #1120](https://github.com/robinebers/openusage/issues/1120) and [pull request #1058](https://github.com/robinebers/openusage/pull/1058).
 

@@ -21,6 +21,7 @@ final class AntigravityDbSchemaTests: XCTestCase {
         }
         addTeardownBlock { try? FileManager.default.removeItem(at: home) }
 
+        try Data().write(to: home.appendingPathComponent("antigravity-unified-session"))
         XCTAssertEqual(
             try AntigravityDbUsageScanner.conversationsDirectories(underGeminiHome: home.path),
             [
